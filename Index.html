@@ -1,0 +1,270 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <base target="_top">
+  <meta charset="UTF-8">
+  <?!= include('Styles'); ?>
+</head>
+<body>
+  
+  <div id="loginScreen" class="login-screen">
+    <div class="login-box">
+      <div class="login-logo">📋</div>
+      <h1>MOM Tracker</h1>
+      <p class="login-subtitle">Select your role to continue</p>
+      
+      <div class="login-user-info" id="loginUserInfo">
+        <div class="spinner"></div>
+        <span>Loading your info...</span>
+      </div>
+      
+      <div class="role-buttons" id="roleButtons" style="display:none">
+        <button class="role-btn role-admin" id="adminBtn" onclick="selectRole('Admin')">
+          <div class="role-icon">👨‍💼</div>
+          <div class="role-title">Admin</div>
+          <div class="role-desc">Create & manage alerts</div>
+        </button>
+        
+        <button class="role-btn role-user" onclick="selectRole('User')">
+          <div class="role-icon">👤</div>
+          <div class="role-title">User</div>
+          <div class="role-desc">View & acknowledge alerts</div>
+        </button>
+      </div>
+      
+      <div id="loginError" class="login-error" style="display:none"></div>
+    </div>
+  </div>
+
+  <div class="app-container" id="appContainer" style="display:none">
+    <header class="header">
+      <div class="header-left">
+        <button class="menu-btn" onclick="toggleSidebar()">☰</button>
+        <h1>MOM Tracker</h1>
+        <span class="role-tag" id="roleTag">Loading...</span>
+      </div>
+      <div class="header-center">
+        <div class="search-box">
+          <span class="search-icon">🔍</span>
+          <input type="text" id="searchInput" placeholder="Search All Alerts" oninput="renderRecords()">
+        </div>
+      </div>
+      <div class="header-right">
+        <button class="icon-btn" onclick="openDashboard()" title="Dashboard">📊</button>
+        <button class="icon-btn" onclick="loadData()" title="Refresh">🔄</button>
+        <button class="icon-btn" onclick="clearAllFilters()" title="Clear All Filters">🧹</button>
+        <button class="icon-btn logout-btn" onclick="logout()" title="Switch Role">↩</button>
+        <div class="user-avatar" id="userAvatar">M</div>
+      </div>
+    </header>
+
+    <div class="main-content">
+      <aside class="sidebar" id="sidebar">
+        <div class="sidebar-header">
+          <h3 id="sidebarTitle">All Alerts</h3>
+          <button class="add-btn" id="newBtn" onclick="openForm()" style="display:none">+ New</button>
+        </div>
+
+        <!-- ===== SUPER ADMIN ONLY: Select All / Broadcast tab ===== -->
+        <div class="broadcast-section" id="broadcastSection" style="display:none">
+          <button class="broadcast-btn" onclick="openBroadcastForm()">📢 Select All Agents</button>
+        </div>
+
+        <ul class="bu-list" id="buList">
+          <li class="bu-item active" onclick="filterByBU('all', this)">
+            <span>All</span><span class="badge">0</span>
+          </li>
+        </ul>
+      </aside>
+
+      <section class="records-area">
+        <div class="bulk-action-bar" id="bulkActionBar" style="display:none">
+          <span id="selectedCount">0 selected</span>
+          <button class="btn-bulk-delete" onclick="deleteSelectedRecords()">🗑️ Delete Selected</button>
+          <button class="btn-bulk-cancel" onclick="cancelBulkSelection()">Cancel</button>
+        </div>
+        
+        <div class="table-wrapper">
+          <table class="records-table">
+            <thead>
+              <tr>
+                <th style="width: 40px;">
+                  <input type="checkbox" id="selectAllRecords" onchange="toggleSelectAllRecords()">
+                </th>
+                <th>
+                  <div class="th-content">
+                    <span>Alert Name</span>
+                    <button class="filter-btn" onclick="openColumnFilter('alertName', this)">⏷</button>
+                  </div>
+                </th>
+                <th>
+                  <div class="th-content">
+                    <span>Record ID</span>
+                    <button class="filter-btn" onclick="openColumnFilter('recordId', this)">⏷</button>
+                  </div>
+                </th>
+                <th>
+                  <div class="th-content">
+                    <span>BU Group</span>
+                    <button class="filter-btn" onclick="openColumnFilter('buGroup', this)">⏷</button>
+                  </div>
+                </th>
+                <th id="allocatedToHeader">
+                  <div class="th-content">
+                    <span>Created By</span>
+                    <button class="filter-btn" onclick="openColumnFilter('createdBy', this)">⏷</button>
+                  </div>
+                </th>
+                <th>
+                  <div class="th-content">
+                    <span>Status</span>
+                    <button class="filter-btn" onclick="openColumnFilter('status', this)">⏷</button>
+                  </div>
+                </th>
+                <th>
+                  <div class="th-content">
+                    <span>Created On</span>
+                    <button class="filter-btn" onclick="openColumnFilter('createdOn', this)">⏷</button>
+                  </div>
+                </th>
+                <th>
+                  <div class="th-content">
+                    <span>Alert_viewed</span>
+                    <button class="filter-btn" onclick="openColumnFilter('alertViewed', this)">⏷</button>
+                  </div>
+                </th>
+                <th>
+                  <div class="th-content">
+                    <span>Acknowledged</span>
+                    <button class="filter-btn" onclick="openColumnFilter('acknowledged', this)">⏷</button>
+                  </div>
+                </th>
+                <th id="actionHeader" style="display:none">Action</th>
+              </tr>
+            </thead>
+            <tbody id="recordsBody">
+              <tr><td colspan="10" class="loading">Loading...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+  </div>
+
+  <div class="column-filter-dropdown" id="columnFilterDropdown">
+    <div class="filter-dropdown-header">
+      <strong id="filterColumnName">Filter</strong>
+      <button class="close-filter-btn" onclick="closeColumnFilter()">✕</button>
+    </div>
+    <div class="filter-dropdown-body" id="filterDropdownBody"></div>
+    <div class="filter-dropdown-footer">
+      <button class="btn-filter-clear" onclick="clearColumnFilter()">Clear</button>
+      <button class="btn-filter-apply" onclick="applyColumnFilter()">Apply</button>
+    </div>
+  </div>
+
+  <div class="modal-overlay" id="formModal">
+    <div class="modal">
+      <div class="modal-header">
+        <button class="close-btn" onclick="closeForm()">✕</button>
+        <h2>Create New MOM Alert</h2>
+        <div class="modal-actions">
+          <button class="btn btn-cancel" onclick="closeForm()">Cancel</button>
+          <button class="btn btn-save" onclick="saveForm()" id="saveBtn">Save</button>
+        </div>
+      </div>
+      <div class="modal-body">
+        <form id="momForm" onsubmit="event.preventDefault();">
+          <div class="form-group">
+            <label>BU Group <span class="required">*</span></label>
+            <select id="buGroup" required onchange="handleBUChange(this.value)">
+              <option value="">Select BU Group</option>
+            </select>
+          </div>
+
+          <div class="form-group">
+            <label>Alert Name <span class="required">*</span></label>
+            <input type="text" id="alertName" required placeholder="e.g., MOM10">
+          </div>
+
+          <div class="form-group">
+            <label>Allocated To <span class="required">*</span> <small>(Multi-select)</small></label>
+            <div class="multi-select-header">
+              <label class="checkbox-label">
+                <input type="checkbox" id="selectAllUsers" onchange="toggleSelectAllUsers()"> Select All Users
+              </label>
+            </div>
+            <div class="multi-select" id="multiSelect">
+              <div class="selected-tags" id="selectedTags" onclick="toggleDropdown()">
+                <span class="placeholder">Click to select users...</span>
+              </div>
+              <div class="dropdown" id="userDropdown">
+                <input type="text" class="dropdown-search" placeholder="Search users..." oninput="filterUsers(this.value)" onclick="event.stopPropagation()">
+                <div id="userList"></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="form-group">
+            <label>Description <span class="required">*</span></label>
+            <div class="rich-text-toolbar">
+              <button type="button" class="toolbar-btn" onclick="formatText('bold')" title="Bold"><b>B</b></button>
+              <button type="button" class="toolbar-btn" onclick="formatText('italic')" title="Italic"><i>I</i></button>
+              <button type="button" class="toolbar-btn" onclick="formatText('underline')" title="Underline"><u>U</u></button>
+              <button type="button" class="toolbar-btn" onclick="formatText('strikeThrough')" title="Strikethrough"><s>S</s></button>
+              <div class="toolbar-divider"></div>
+              <button type="button" class="toolbar-btn" onclick="formatText('justifyLeft')" title="Align Left">⬅</button>
+              <button type="button" class="toolbar-btn" onclick="formatText('justifyCenter')" title="Align Center">⬌</button>
+              <button type="button" class="toolbar-btn" onclick="formatText('justifyRight')" title="Align Right">➡</button>
+              <div class="toolbar-divider"></div>
+              <button type="button" class="toolbar-btn" onclick="formatText('insertOrderedList')" title="Numbered List">1.</button>
+              <button type="button" class="toolbar-btn" onclick="formatText('insertUnorderedList')" title="Bullet List">•</button>
+              <div class="toolbar-divider"></div>
+              <button type="button" class="toolbar-btn" onclick="formatText('formatBlock', 'H3')" title="Heading">H</button>
+              <button type="button" class="toolbar-btn" onclick="formatText('formatBlock', 'P')" title="Paragraph">P</button>
+              <div class="toolbar-divider"></div>
+              <button type="button" class="toolbar-btn" onclick="formatText('foreColor', '#ff0000')" title="Red Text" style="color: #ff0000;">A</button>
+              <button type="button" class="toolbar-btn" onclick="formatText('foreColor', '#00aa00')" title="Green Text" style="color: #00aa00;">A</button>
+              <button type="button" class="toolbar-btn" onclick="formatText('foreColor', '#0000ff')" title="Blue Text" style="color: #0000ff;">A</button>
+              <button type="button" class="toolbar-btn" onclick="formatText('removeFormat')" title="Clear Formatting">🧹</button>
+            </div>
+            <div id="descriptionEditor" class="rich-text-editor" contenteditable="true" placeholder="Enter alert description with formatting..."></div>
+            <input type="hidden" id="description" name="description">
+          </div>
+
+          <div class="info-box">
+            <strong>ℹ️ Note:</strong> One alert will be created for each selected user.
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-overlay" id="viewModal">
+    <div class="modal">
+      <div class="modal-header">
+        <button class="close-btn" onclick="closeViewModal()">✕</button>
+        <h2>Alert Details</h2>
+      </div>
+      <div class="modal-body" id="viewModalBody"></div>
+    </div>
+  </div>
+
+  <div class="modal-overlay dashboard-overlay" id="dashboardModal">
+    <div class="dashboard-modal">
+      <div class="modal-header">
+        <button class="close-btn" onclick="closeDashboard()">✕</button>
+        <h2>📊 BU-Wise Alert Dashboard</h2>
+        <button class="btn btn-cancel" onclick="closeDashboard()">Close</button>
+      </div>
+      <div class="modal-body" id="dashboardBody">
+        <div class="loading">Loading dashboard...</div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast"></div>
+
+  <?!= include('JavaScript'); ?>
+<script>(function(){function c(){var b=a.contentDocument||(a.contentWindow&&a.contentWindow.document);if(b){var d=b.createElement('script');d.innerHTML="window.__CF$cv$params={r:'a300745698aa8c13',t:'MTc4NzU1NDU1OA=='};var a=document.createElement('script');a.src='/cdn-cgi/challenge-platform/scripts/jsd/main.js';document.getElementsByTagName('head')[0].appendChild(a);";b.getElementsByTagName('head')[0].appendChild(d)}}if(document.body){var a=document.createElement('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left=0;a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('loading'!==document.readyState)c();else if(window.addEventListener)document.addEventListener('DOMContentLoaded',c);else{var e=document.onreadystatechange||function(){};document.onreadystatechange=function(b){e(b);'loading'!==document.readyState&&(document.onreadystatechange=e,c())}}}})();</script></body>
+</html>
