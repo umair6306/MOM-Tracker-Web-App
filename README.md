@@ -41,10 +41,10 @@ Alert creation & allocation
 
 # Roles
 
-Role	Sees	Can do
+ Role ---------------->  Sees ----------------> Can do
 Super Admin -->	All BUs, all records --->	Create/broadcast alerts, delete, all dashboards, all admin tools
 Supervisor	--> Only their own BU	---> Create alerts for their BU, view/delete their BU's records
-Agent	      --> Only rows allocated to them. View details, acknowledge with a response
+Agent	    --> Only rows allocated to them. ---> View details, acknowledge with a response
 
 #Roles come from the Users sheet and every server function re-checks them — the UI never decides
 access on its own.
