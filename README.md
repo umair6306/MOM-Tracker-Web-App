@@ -41,26 +41,23 @@ Alert creation & allocation
 
 # Roles
 
- Role ---------------->  Sees ----------------> Can do
-Super Admin -->	All BUs, all records --->	Create/broadcast alerts, delete, all dashboards, all admin tools
-Supervisor	--> Only their own BU	---> Create alerts for their BU, view/delete their BU's records
-Agent	    --> Only rows allocated to them. ---> View details, acknowledge with a response
+1. Super Admin -->	All BUs, all records --->	Create/broadcast alerts, delete, all dashboards, all admin tools
+2. Supervisor	--> Only their own BU	---> Create alerts for their BU, view/delete their BU's records
+3. Agent --> Only rows allocated to them. ---> View details, acknowledge with a response
 
-#Roles come from the Users sheet and every server function re-checks them — the UI never decides
-access on its own.
+#Roles come from the Users sheet and every server function re-checks them — the UI never decides access on its own.
 
 
 # Data model
-
-Sheet	                                                   Purpose
+                                                   
 Sheet1 (records)	          -->               One row per agent per alert: Record ID, BU Group, Alert Name, Allocated To, Designation,
                                                  Status, created/viewed/acknowledged timestamps, Description, Reminder flags
                                                  
 Sheet2 (summary)	          -->               Alert-level roll-up: assigned vs acknowledged counts
 
-Agent Responses	            -->               Timestamp, Record ID, BU, alert, agent and the written response
+Agent Responses	              -->               Timestamp, Record ID, BU, alert, agent and the written response
 
-Users spreadsheet           -->               A email · B name · C role · D BU.
+Users spreadsheet             -->               A email · B name · C role · D BU.
 
 
 # Tech
