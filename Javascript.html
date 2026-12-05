@@ -1,0 +1,1612 @@
+
+<script>
+  var allRecords = [];
+  var allUsers = [];
+  var selectedUsers = [];
+  var selectedRecordIndices = [];
+  var currentFilter = 'all';
+  var userInfo = { email: '', name: '', role: '', bu: '', viewMode: '' };
+  var availableBUs = [];
+
+  // ===== AUTO-LOGOUT (inactivity) =====
+  var IDLE_TIMEOUT_MS = 5 * 60 * 1000; // 5 minutes of inactivity
+  var idleTimer = null;
+  var idleListenersAttached = false;
+  var broadcastMode = false;
+  
+  var dashboardSelectedDates = [];
+  var dashboardAllDates = [];
+  var dashboardFilterApplied = false;
+
+  var columnFilters = {
+    alertName: [], recordId: [], buGroup: [], createdBy: [],
+    status: [], createdOn: [], alertViewed: [], acknowledged: []
+  };
+  
+  var currentFilterColumn = '';
+  var filterOptions = { keys: [], map: {} };
+  var filterTempValues = [];
+
+  function initApp() {
+    var userInfoEl = document.getElementById('loginUserInfo');
+    if (!userInfoEl) return;
+    
+    google.script.run
+      .withSuccessHandler(function(info) { handleLoginInfo(info); })
+      .withFailureHandler(function(err) {
+        userInfoEl.innerHTML = '❌ Error: ' + (err.message || 'Unknown error');
+        document.getElementById('loginError').style.display = 'block';
+        document.getElementById('loginError').innerHTML = 'Please refresh the page or contact admin.';
+      })
+      .getCurrentUserInfo();
+  }
+
+  function handleLoginInfo(info) {
+    var userInfoEl = document.getElementById('loginUserInfo');
+    if (!info) { userInfoEl.innerHTML = '❌ No response from server'; return; }
+    if (info.found) {
+      var roleDisplay = info.role + (info.bu ? ' (' + info.bu + ')' : '');
+      userInfoEl.innerHTML = 'Logged in as: <strong>' + info.name + '</strong><br><small>' + info.email + ' — ' + roleDisplay + '</small>';
+      document.getElementById('roleButtons').style.display = 'grid';
+      
+      // Disable Admin button for Agent role
+      if (info.role === 'Agent') {
+        var adminBtn = document.getElementById('adminBtn');
+        if (adminBtn) {
+          adminBtn.style.opacity = '0.4';
+          adminBtn.title = 'You do not have Admin access';
+        }
+      }
+    } else {
+      userInfoEl.innerHTML = '❌ Email <strong>' + (info.email || 'unknown') + '</strong> not registered';
+      document.getElementById('loginError').style.display = 'block';
+      document.getElementById('loginError').innerHTML = '⚠️ Please contact your administrator to add your email.';
+    }
+  }
+
+  function selectRole(role) {
+    var errorEl = document.getElementById('loginError');
+    errorEl.style.display = 'none';
+    var btns = document.querySelectorAll('.role-btn');
+    for (var i = 0; i < btns.length; i++) btns[i].disabled = true;
+    
+    google.script.run
+      .withSuccessHandler(function(res) {
+        if (res && res.success) {
+          userInfo = res.userInfo;
+          showApp();
+        } else {
+          errorEl.style.display = 'block';
+          errorEl.textContent = res ? res.message : 'Unknown error';
+          for (var i = 0; i < btns.length; i++) btns[i].disabled = false;
+        }
+      })
+      .withFailureHandler(function(err) {
+        errorEl.style.display = 'block';
+        errorEl.textContent = err.message || 'Server error';
+        for (var i = 0; i < btns.length; i++) btns[i].disabled = false;
+      })
+      .verifyRoleAccess(role);
+  }
+
+  function showApp() {
+    document.getElementById('loginScreen').style.display = 'none';
+    document.getElementById('appContainer').style.display = 'flex';
+    document.getElementById('userAvatar').textContent = userInfo.name.charAt(0).toUpperCase();
+    document.getElementById('userAvatar').title = userInfo.name + ' (' + userInfo.email + ')';
+    
+    var roleTag = document.getElementById('roleTag');
+    var roleLabel = userInfo.role;
+    if (userInfo.viewMode === 'User') roleLabel = 'Agent View';
+    else if (userInfo.role === 'Super Admin') roleLabel = 'Super Admin';
+    else if (userInfo.role === 'Supervisor') roleLabel = 'Supervisor (' + userInfo.bu + ')';
+    
+    roleTag.textContent = roleLabel;
+    roleTag.className = 'role-tag ' + (userInfo.viewMode === 'Admin' ? 'admin' : 'user');
+    
+    // Show/hide create button and columns based on role
+    var canCreate = (userInfo.viewMode === 'Admin') && (userInfo.role === 'Super Admin' || userInfo.role === 'Supervisor');
+    
+    if (canCreate) {
+      document.getElementById('newBtn').style.display = 'inline-block';
+      document.getElementById('actionHeader').style.display = '';
+    } else {
+      document.getElementById('newBtn').style.display = 'none';
+      document.getElementById('actionHeader').style.display = 'none';
+    }
+    
+    if (userInfo.viewMode === 'Admin') {
+      document.getElementById('sidebarTitle').textContent = userInfo.role === 'Supervisor' ? 
+        userInfo.bu + ' Alerts' : 'All Alerts';
+      document.getElementById('allocatedToHeader').innerHTML = 
+        '<div class="th-content"><span>Allocated To</span><button class="filter-btn" onclick="openColumnFilter(\'createdBy\', this)">⏷</button></div>';
+    } else {
+      document.getElementById('sidebarTitle').textContent = 'My Alerts';
+      document.getElementById('allocatedToHeader').innerHTML = 
+        '<div class="th-content"><span>Created By</span><button class="filter-btn" onclick="openColumnFilter(\'createdBy\', this)">⏷</button></div>';
+    }
+    
+    loadData();
+    loadUsers();
+    loadAvailableBUs();
+
+    // Show the "Select All Agents" broadcast tab ONLY for Super Admin
+    var broadcastSection = document.getElementById('broadcastSection');
+    if (broadcastSection) {
+      broadcastSection.style.display = (userInfo.role === 'Super Admin') ? 'block' : 'none';
+    }
+
+    // Start the auto-logout inactivity timer
+    startIdleTimer();
+  }
+
+  function loadAvailableBUs() {
+    google.script.run
+      .withSuccessHandler(function(bus) {
+        availableBUs = bus || [];
+        populateBUDropdown();
+      })
+      .getBUGroupsForAdmin();
+  }
+
+  function populateBUDropdown() {
+    var select = document.getElementById('buGroup');
+    if (!select) return;
+    var html = '<option value="">Select BU Group</option>';
+    availableBUs.forEach(function(bu) {
+      html += '<option value="' + bu + '">' + bu + '</option>';
+    });
+    select.innerHTML = html;
+    
+    // If supervisor has only 1 BU, auto-select it
+    if (availableBUs.length === 1) {
+      select.value = availableBUs[0];
+    }
+  }
+
+  function logout() {
+    if (!confirm('Switch role / Logout?')) return;
+    doLogout();
+  }
+
+  // Auto logout when idle for 5 minutes (silent — no message shown)
+  function autoLogout() {
+    doLogout();
+  }
+
+  function doLogout() {
+    stopIdleTimer();
+    // Close any open modals
+    ['formModal', 'viewModal', 'dashboardModal', 'columnFilterDropdown', 'excelSlicerDropdown'].forEach(function(id) {
+      var el = document.getElementById(id);
+      if (el) el.classList.remove('active');
+    });
+    document.getElementById('appContainer').style.display = 'none';
+    document.getElementById('loginScreen').style.display = 'flex';
+    var btns = document.querySelectorAll('.role-btn');
+    for (var i = 0; i < btns.length; i++) btns[i].disabled = false;
+    userInfo = { email: '', name: '', role: '', bu: '', viewMode: '' };
+    allRecords = [];
+    selectedRecordIndices = [];
+    selectedUsers = [];
+    broadcastMode = false;
+    // Re-run login check so the screen refreshes correctly (e.g. Admin disabled for Agents)
+    initApp();
+  }
+
+  // ===== AUTO-LOGOUT: inactivity timer =====
+  function startIdleTimer() {
+    resetIdleTimer();
+    if (!idleListenersAttached) {
+      var events = ['mousemove', 'mousedown', 'keydown', 'scroll', 'touchstart', 'click', 'wheel'];
+      events.forEach(function(ev) {
+        document.addEventListener(ev, resetIdleTimer, true);
+      });
+      idleListenersAttached = true;
+    }
+  }
+
+  function stopIdleTimer() {
+    if (idleTimer) clearTimeout(idleTimer);
+    idleTimer = null;
+  }
+
+  function resetIdleTimer() {
+    // Only count activity while the app (not the login screen) is visible
+    var app = document.getElementById('appContainer');
+    if (!app || app.style.display === 'none') return;
+    if (idleTimer) clearTimeout(idleTimer);
+    idleTimer = setTimeout(autoLogout, IDLE_TIMEOUT_MS);
+  }
+
+  function loadData() {
+    document.getElementById('recordsBody').innerHTML = '<tr><td colspan="10" class="loading">Loading...</td></tr>';
+    selectedRecordIndices = [];
+    updateBulkActionBar();
+    google.script.run
+      .withSuccessHandler(function(data) {
+        allRecords = data.records;
+        renderSidebar();
+        renderRecords();
+        updateFilterButtons();
+      })
+      .withFailureHandler(function(err) { showToast('Error: ' + err.message, 'error'); })
+      .getAllRecords(userInfo.viewMode);
+  }
+
+  function loadUsers() {
+    // Load users filtered by admin's role
+    if (userInfo.viewMode === 'Admin') {
+      google.script.run
+        .withSuccessHandler(function(users) { allUsers = users; })
+        .getUsersForAdmin();
+    } else {
+      google.script.run
+        .withSuccessHandler(function(users) { allUsers = users; })
+        .getAllUsers();
+    }
+  }
+
+  function renderSidebar() {
+    var groups = {};
+    allRecords.forEach(function(r) {
+      var bu = r['BU Group'] || 'Unknown';
+      groups[bu] = (groups[bu] || 0) + 1;
+    });
+
+    var list = document.getElementById('buList');
+    var html = '<li class="bu-item ' + (currentFilter === 'all' ? 'active' : '') + '" onclick="filterByBU(\'all\', this)">' +
+               '<span>All</span><span class="badge">' + allRecords.length + '</span></li>';
+    
+    Object.keys(groups).sort().forEach(function(bu) {
+      html += '<li class="bu-item ' + (currentFilter === bu ? 'active' : '') + '" onclick="filterByBU(\'' + bu + '\', this)">' +
+              '<span>' + bu + '</span><span class="badge">' + groups[bu] + '</span></li>';
+    });
+    list.innerHTML = html;
+  }
+
+  function filterByBU(bu, el) {
+    currentFilter = bu;
+    var items = document.querySelectorAll('.bu-item');
+    for (var i = 0; i < items.length; i++) items[i].classList.remove('active');
+    el.classList.add('active');
+    selectedRecordIndices = [];
+    updateBulkActionBar();
+    renderRecords();
+  }
+
+  function renderRecords() {
+    var search = document.getElementById('searchInput').value.toLowerCase();
+    var filtered = allRecords;
+    
+    if (currentFilter !== 'all') filtered = filtered.filter(function(r) { return r['BU Group'] === currentFilter; });
+    if (search) filtered = filtered.filter(function(r) {
+      return Object.values(r).some(function(v) { return String(v).toLowerCase().indexOf(search) !== -1; });
+    });
+    
+    if (columnFilters.alertName.length > 0) filtered = filtered.filter(function(r) {
+      return columnFilters.alertName.indexOf(String(r['Alert Name'] || '')) !== -1;
+    });
+    if (columnFilters.recordId.length > 0) filtered = filtered.filter(function(r) {
+      return columnFilters.recordId.indexOf(String(r['Record ID'] || '')) !== -1;
+    });
+    if (columnFilters.buGroup.length > 0) filtered = filtered.filter(function(r) {
+      return columnFilters.buGroup.indexOf(String(r['BU Group'] || '')) !== -1;
+    });
+    if (columnFilters.createdBy.length > 0) filtered = filtered.filter(function(r) {
+      var val = userInfo.viewMode === 'Admin' ? r['Allocated To'] : r['Alert_Created_By'];
+      return columnFilters.createdBy.indexOf(String(val || '')) !== -1;
+    });
+    if (columnFilters.status.length > 0) filtered = filtered.filter(function(r) {
+      var isComplete = isTrue(r['Alert_viewed']) && isTrue(r['Acknowledged']);
+      return columnFilters.status.indexOf(isComplete ? 'Y' : 'N') !== -1;
+    });
+    if (columnFilters.createdOn.length > 0) {
+      filtered = filtered.filter(function(r) {
+        return columnFilters.createdOn.indexOf(formatDateOnly(r['Alert_Created_On'])) !== -1;
+      });
+    }
+    if (columnFilters.alertViewed.length > 0) filtered = filtered.filter(function(r) {
+      return columnFilters.alertViewed.indexOf(isTrue(r['Alert_viewed']) ? 'Y' : 'N') !== -1;
+    });
+    if (columnFilters.acknowledged.length > 0) filtered = filtered.filter(function(r) {
+      return columnFilters.acknowledged.indexOf(isTrue(r['Acknowledged']) ? 'Y' : 'N') !== -1;
+    });
+
+    var tbody = document.getElementById('recordsBody');
+    if (filtered.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="10" class="loading">No records found</td></tr>';
+      return;
+    }
+
+    var isAdminView = userInfo.viewMode === 'Admin';
+    var canDelete = isAdminView && (userInfo.role === 'Super Admin' || userInfo.role === 'Supervisor');
+
+    // Plain table rows (no month/day partition bands — filters handle date grouping)
+    var html = '';
+    filtered.forEach(function(r) {
+      html += buildRecordRowHtml(r, isAdminView, canDelete);
+    });
+    
+    tbody.innerHTML = html;
+    updateSelectAllCheckbox();
+  }
+
+  // Helper: builds one alert row (same as before, extracted so it can be reused inside day groups)
+  function buildRecordRowHtml(r, isAdminView, canDelete) {
+    var viewed = isTrue(r['Alert_viewed']);
+    var acked = isTrue(r['Acknowledged']);
+    var status = (viewed && acked) ? 'Y' : 'N';
+    var isOwnAlert = String(r['Allocated To']).toLowerCase().trim() === userInfo.email.toLowerCase().trim();
+    var canToggle = !isAdminView && isOwnAlert;
+    var isSelected = selectedRecordIndices.indexOf(r.rowIndex) !== -1;
+    
+    var checkboxHtml = canDelete ? 
+      '<td><input type="checkbox" class="record-checkbox" data-rowindex="' + r.rowIndex + '" ' + 
+      (isSelected ? 'checked' : '') + ' onclick="toggleRecordSelection(' + r.rowIndex + ', this)"></td>' : 
+      '<td></td>';
+    
+    var viewedToggle = '<div class="yn-toggle">' +
+      '<button class="yn-btn no ' + (!viewed ? 'active' : '') + '"' +
+      (!canToggle ? ' disabled' : ' onclick="markStatus(' + r.rowIndex + ', \'Alert_viewed\', \'FALSE\')"') + '>N</button>' +
+      '<button class="yn-btn yes ' + (viewed ? 'active' : '') + '"' +
+      (!canToggle ? ' disabled' : ' onclick="markStatus(' + r.rowIndex + ', \'Alert_viewed\', \'TRUE\')"') + '>Y</button>' +
+      '</div>';
+    
+    var ackToggle = '<div class="yn-toggle">' +
+      '<button class="yn-btn no ' + (!acked ? 'active' : '') + '"' +
+      (!canToggle ? ' disabled' : ' onclick="markStatus(' + r.rowIndex + ', \'Acknowledged\', \'FALSE\')"') + '>N</button>' +
+      '<button class="yn-btn yes ' + (acked ? 'active' : '') + '"' +
+      (!canToggle ? ' disabled' : ' onclick="markStatus(' + r.rowIndex + ', \'Acknowledged\', \'TRUE\')"') + '>Y</button>' +
+      '</div>';
+    
+    var actionCell = canDelete ? '<td><button class="action-btn btn-del" onclick="event.stopPropagation();deleteRec(' + r.rowIndex + ')">Delete</button></td>' : '';
+    var allocatedToCell = isAdminView ? (r['Allocated To'] || '') : (r['Alert_Created_By'] || '');
+    
+    return '<tr onclick="viewDetails(' + r.rowIndex + ')" class="' + (isSelected ? 'selected' : '') + '" style="cursor:pointer">' +
+            checkboxHtml +
+            '<td><strong>' + (r['Alert Name'] || '') + '</strong></td>' +
+            '<td>' + (r['Record ID'] || '') + '</td>' +
+            '<td>' + (r['BU Group'] || '') + '</td>' +
+            '<td>' + allocatedToCell + '</td>' +
+            '<td><span class="status-badge ' + (status === 'Y' ? 'status-y' : 'status-n') + '">' + status + '</span></td>' +
+            '<td>' + formatDate(r['Alert_Created_On']) + '</td>' +
+            '<td onclick="event.stopPropagation()">' + viewedToggle + '</td>' +
+            '<td onclick="event.stopPropagation()">' + ackToggle + '</td>' +
+            actionCell + '</tr>';
+  }
+
+  function formatDateOnly(dateStr) {
+    if (!dateStr) return '';
+    try {
+      var d = new Date(dateStr);
+      if (isNaN(d.getTime())) return '';
+      return String(d.getDate()).padStart(2, '0') + '/' + String(d.getMonth() + 1).padStart(2, '0') + '/' + d.getFullYear();
+    } catch(e) { return ''; }
+  }
+
+  function isTrue(v) { return v === true || v === 'TRUE' || v === 'true' || v === 'Y' || v === 'y'; }
+
+  function formatDate(dateStr) {
+    if (!dateStr) return '-';
+    try {
+      var d = new Date(dateStr);
+      if (isNaN(d.getTime())) return dateStr;
+      return d.toLocaleString('en-GB', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+    } catch(e) { return dateStr; }
+  }
+
+  // ===================== FORM: OPEN / CLOSE =====================
+
+  function openForm() {
+    var canCreate = userInfo.viewMode === 'Admin' && (userInfo.role === 'Super Admin' || userInfo.role === 'Supervisor');
+    if (!canCreate) { showToast('Only Super Admins and Supervisors can create alerts', 'error'); return; }
+    document.getElementById('momForm').reset();
+    document.getElementById('descriptionEditor').innerHTML = '';
+    selectedUsers = [];
+    document.getElementById('selectAllUsers').checked = false;
+    renderSelectedTags();
+    populateBUDropdown();
+    // Normal create mode: BU Group field must be visible
+    var buFG = document.getElementById('buGroup');
+    if (buFG && buFG.closest('.form-group')) buFG.closest('.form-group').style.display = '';
+    document.getElementById('formModal').classList.add('active');
+
+    // ✅ FIX: If BU was auto-selected (Supervisor with only 1 BU), auto-select agents
+    var selectedBU = document.getElementById('buGroup').value;
+    if (selectedBU) {
+      ensureUsersLoadedThenSelect(selectedBU);
+    } else {
+      renderUserList();
+    }
+  }
+
+  // ✅ NEW HELPER: Wait for users to load, then auto-select agents for the BU
+  function ensureUsersLoadedThenSelect(selectedBU) {
+    if (allUsers && allUsers.length > 0) {
+      // Users already loaded — auto-select agents immediately
+      autoSelectAgentsForBU(selectedBU);
+    } else {
+      // Users not loaded yet — fetch and then select
+      var fetchFn = (userInfo.viewMode === 'Admin') ? 'getUsersForAdmin' : 'getAllUsers';
+      google.script.run
+        .withSuccessHandler(function(users) {
+          allUsers = users || [];
+          autoSelectAgentsForBU(selectedBU);
+        })
+        .withFailureHandler(function(err) {
+          showToast('Failed to load users: ' + err.message, 'error');
+          renderUserList();
+        })
+        [fetchFn]();
+    }
+  }
+
+  // ✅ NEW HELPER: Auto-select agents for a given BU (silent — no toast)
+  function autoSelectAgentsForBU(bu) {
+    selectedUsers = [];
+    allUsers.forEach(function(u) {
+      if (u.bu === bu && u.role === 'Agent') selectedUsers.push(u.email);
+    });
+    renderSelectedTags();
+    renderUserList();
+    updateSelectAllUsersCheckbox();
+  }
+
+  function closeForm() {
+    broadcastMode = false;
+    document.getElementById('formModal').classList.remove('active');
+    document.getElementById('userDropdown').classList.remove('active');
+  }
+
+  // ✅ NEW: Super Admin broadcast — opens the create form with ALL agents auto-selected
+  function openBroadcastForm() {
+    if (userInfo.role !== 'Super Admin') {
+      showToast('Only Super Admins can broadcast to all agents', 'error');
+      return;
+    }
+    broadcastMode = true;
+    document.getElementById('momForm').reset();
+    document.getElementById('descriptionEditor').innerHTML = '';
+    selectedUsers = [];
+    (allUsers || []).forEach(function(u) {
+      if (u.role === 'Agent') selectedUsers.push(u.email);
+    });
+    document.getElementById('selectAllUsers').checked = true;
+    renderSelectedTags();
+    populateBUDropdown();
+    updateSelectAllUsersCheckbox();
+    // Broadcast mode: hide the BU Group field (sending to ALL agents, not a specific BU)
+    var buFG = document.getElementById('buGroup');
+    if (buFG && buFG.closest('.form-group')) buFG.closest('.form-group').style.display = 'none';
+    document.getElementById('formModal').classList.add('active');
+    renderUserList();
+  }
+
+  function toggleDropdown() {
+    var dd = document.getElementById('userDropdown');
+    dd.classList.toggle('active');
+    if (dd.classList.contains('active')) renderUserList();
+  }
+
+  function renderUserList(filter) {
+    filter = filter || '';
+    var list = document.getElementById('userList');
+    
+    // For Supervisor, filter users by their BU. For Super Admin, show all agents
+    var usersToShow = allUsers.filter(function(u) {
+      // Only show Agents (not admins/supervisors) in the selection list
+      return u.role === 'Agent';
+    });
+    
+    var filtered = usersToShow.filter(function(u) {
+      return u.name.toLowerCase().indexOf(filter.toLowerCase()) !== -1 ||
+             u.email.toLowerCase().indexOf(filter.toLowerCase()) !== -1;
+    });
+    
+    if (filtered.length === 0) {
+      list.innerHTML = '<div style="padding:15px;color:#888;text-align:center">No users found</div>';
+      return;
+    }
+    
+    var html = '';
+    filtered.forEach(function(u) {
+      var isSelected = selectedUsers.indexOf(u.email) !== -1;
+      html += '<div class="user-option ' + (isSelected ? 'selected' : '') + '" onclick="toggleUser(\'' + u.email + '\')">' +
+              '<div><div style="font-weight:500">' + u.name + '</div>' +
+              '<div style="font-size:11px;color:#888">' + u.email + (u.bu ? ' • ' + u.bu : '') + '</div></div>' +
+              '<span class="role-mini">' + u.role + '</span></div>';
+    });
+    list.innerHTML = html;
+  }
+
+  function filterUsers(val) { renderUserList(val); }
+
+  function toggleUser(email) {
+    var idx = selectedUsers.indexOf(email);
+    if (idx > -1) selectedUsers.splice(idx, 1);
+    else selectedUsers.push(email);
+    renderSelectedTags();
+    var searchInput = document.querySelector('.dropdown-search');
+    renderUserList(searchInput ? searchInput.value : '');
+    updateSelectAllUsersCheckbox();
+  }
+
+  function renderSelectedTags() {
+    var container = document.getElementById('selectedTags');
+    if (selectedUsers.length === 0) {
+      container.innerHTML = '<span class="placeholder">Click to select users...</span>';
+      return;
+    }
+    var html = '';
+    selectedUsers.forEach(function(email) {
+      var u = allUsers.find(function(x) { return x.email === email; });
+      var name = u ? u.name : email;
+      html += '<span class="tag">' + name + '<button class="tag-remove" onclick="event.stopPropagation();toggleUser(\'' + email + '\')">✕</button></span>';
+    });
+    container.innerHTML = html;
+  }
+
+  function toggleSelectAllUsers() {
+    var selectAllCheckbox = document.getElementById('selectAllUsers');
+    if (selectAllCheckbox.checked) {
+      selectedUsers = [];
+      allUsers.forEach(function(u) {
+        if (u.role === 'Agent') selectedUsers.push(u.email);
+      });
+    } else {
+      selectedUsers = [];
+    }
+    renderSelectedTags();
+    renderUserList();
+  }
+
+  function updateSelectAllUsersCheckbox() {
+    var selectAllCheckbox = document.getElementById('selectAllUsers');
+    if (!selectAllCheckbox) return;
+    var totalUsers = allUsers.filter(function(u) { return u.role === 'Agent'; }).length;
+    selectAllCheckbox.checked = (selectedUsers.length > 0 && selectedUsers.length === totalUsers);
+  }
+
+  // ✅ FIXED: handleBUChange now guards against empty allUsers
+  function handleBUChange(selectedBU) {
+    if (!selectedBU) return;
+    
+    if (!allUsers || allUsers.length === 0) {
+      ensureUsersLoadedThenSelect(selectedBU);
+      return;
+    }
+    
+    selectedUsers = [];
+    allUsers.forEach(function(u) {
+      if (u.bu === selectedBU && u.role === 'Agent') selectedUsers.push(u.email);
+    });
+    renderSelectedTags();
+    renderUserList();
+    updateSelectAllUsersCheckbox();
+    if (selectedUsers.length > 0) showToast(selectedUsers.length + ' agents auto-selected for ' + selectedBU, 'success');
+    else showToast('No agents found for ' + selectedBU, 'error');
+  }
+
+  function formatText(command, value) {
+    document.execCommand(command, false, value || null);
+    document.getElementById('descriptionEditor').focus();
+  }
+
+  function saveForm() {
+    var descriptionHTML = document.getElementById('descriptionEditor').innerHTML;
+    var descriptionText = document.getElementById('descriptionEditor').innerText.trim();
+
+    var formData = {
+      // In broadcast mode there is no BU Group — it means "send to ALL agents"
+      buGroup: broadcastMode ? 'All Agents' : document.getElementById('buGroup').value,
+      alertName: document.getElementById('alertName').value.trim(),
+      allocatedTo: selectedUsers,
+      description: descriptionHTML
+    };
+
+    if (!broadcastMode && !formData.buGroup) return showToast('Select BU Group', 'error');
+    if (!formData.alertName) return showToast('Enter Alert Name', 'error');
+    if (selectedUsers.length === 0) return showToast('Select at least one user', 'error');
+    if (!descriptionText || descriptionText === '') return showToast('❗ Description is required.', 'error');
+
+    var saveBtn = document.getElementById('saveBtn');
+    saveBtn.disabled = true;
+    saveBtn.textContent = 'Saving...';
+    
+    google.script.run
+      .withSuccessHandler(function(res) {
+        showToast('Created ' + res.count + ' alert(s)!', 'success');
+        closeForm();
+        loadData();
+        saveBtn.disabled = false;
+        saveBtn.textContent = 'Save';
+      })
+      .withFailureHandler(function(err) {
+        showToast('Error: ' + err.message, 'error');
+        saveBtn.disabled = false;
+        saveBtn.textContent = 'Save';
+      })
+      .addRecord(formData);
+  }
+
+  function markStatus(rowIndex, field, value) {
+    var fieldLabel = field === 'Alert_viewed' ? 'viewed' : 'acknowledged';
+    var action = value === 'TRUE' ? 'Mark as' : 'Unmark';
+    if (!confirm(action + ' ' + fieldLabel + '?')) return;
+    google.script.run
+      .withSuccessHandler(function() { showToast('Updated ' + fieldLabel, 'success'); loadData(); })
+      .withFailureHandler(function(err) { showToast(err.message, 'error'); })
+      .updateAlertStatus(rowIndex, field, value);
+  }
+
+  function viewDetails(rowIndex) {
+    var r = allRecords.find(function(x) { return x.rowIndex === rowIndex; });
+    if (!r) return;
+    
+    var isAdminView = userInfo.viewMode === 'Admin';
+    var viewed = isTrue(r['Alert_viewed']);
+    var acked = isTrue(r['Acknowledged']);
+    var isOwnAlert = String(r['Allocated To']).toLowerCase().trim() === userInfo.email.toLowerCase().trim();
+    
+    if (!isAdminView && isOwnAlert && !viewed) {
+      google.script.run.withSuccessHandler(function() { loadData(); }).updateAlertStatus(rowIndex, 'Alert_viewed', 'TRUE');
+    }
+    
+    var html = '';
+    
+    if (!isAdminView && r['Description'] && String(r['Description']).trim() !== '') {
+      var descText = escapeHtml(String(r['Description'])).replace(/\n/g, '<br>');
+      html += '<div class="description-highlight">' +
+              '<div class="desc-label">📝 Message from Admin</div>' +
+              '<div class="desc-content">' + descText + '</div>' +
+              '</div>';
+    }
+    
+    html += '<div class="info-section-header">📋 Alert Information</div>';
+    
+    var fields = [
+      'Record ID', 'BU Group', 'Alert Name', 'Allocated To', 'Designation', 'Status',
+      'Alert_Created_By', 'Alert_Created_On', 'Allocated_By', 'Allocated_on',
+      'Alert_viewed', 'Alert_viewed_on', 'Acknowledged', 'Acknowledged_on', 'Date'
+    ];
+    
+    fields.forEach(function(f) {
+      var val = r[f];
+      if (f.indexOf('_on') !== -1 || f.indexOf('On') !== -1 || f === 'Date') val = formatDate(val);
+      if (f === 'Status') val = (viewed && acked) ? '✅ TRUE' : '❌ FALSE';
+      else if (f === 'Alert_viewed' || f === 'Acknowledged') val = isTrue(val) ? '✅ Yes' : '❌ No';
+      html += '<div class="detail-row"><div class="detail-label">' + f + '</div><div class="detail-value">' + (val || '-') + '</div></div>';
+    });
+    
+    if (!isAdminView && isOwnAlert) {
+      html += '<div class="action-section"><h3>👤 Your Actions</h3>';
+      if (acked) {
+        html += '<button class="big-btn btn-already" disabled>✅ Already Acknowledged</button>';
+        html += '<div class="ack-info">You acknowledged this alert on: <strong>' + formatDate(r['Acknowledged_on']) + '</strong></div>';
+        // Show the agent's previously saved message (read-only)
+        if (r['Agent_Response'] && String(r['Agent_Response']).trim() !== '') {
+          html += '<div class="ack-response-box"><div class="ack-response-label">📨 Your Message</div>' +
+                  '<div class="ack-response-text">' + escapeHtml(String(r['Agent_Response'])).replace(/\n/g, '<br>') + '</div></div>';
+        }
+      } else {
+        if (r['Description'] && String(r['Description']).trim() !== '') {
+          html += '<div class="ack-prompt"><label style="display: flex; align-items: flex-start; gap: 10px; cursor: pointer;">' +
+                  '<input type="checkbox" id="ackCheckbox" onchange="toggleAcknowledgeButton(' + rowIndex + ')" style="margin-top: 3px;">' +
+                  '<span>Please read the description above carefully before acknowledging.</span></label></div>';
+        }
+        // ✅ NEW: optional message/response box for the agent at acknowledgement time
+        html += '<div class="form-group" style="margin:15px 0 10px 0;">' +
+                '<label>💬 Message / Reaction <small>(optional — saved to a separate sheet)</small></label>' +
+                '<textarea id="ackResponse" class="ack-textarea" placeholder="Type your reply or reaction here (optional)..."></textarea>' +
+                '</div>';
+        html += '<button class="big-btn btn-yes" id="ackButton" disabled onclick="submitAcknowledgment(' + rowIndex + ')">✓ I Have Read & Acknowledge This Alert</button>';
+      }
+      html += '</div>';
+    }
+    
+    document.getElementById('viewModalBody').innerHTML = html;
+    document.getElementById('viewModal').classList.add('active');
+  }
+
+  function escapeHtml(text) {
+    var div = document.createElement('div');
+    div.textContent = text;
+    return div.innerHTML;
+  }
+
+  function closeViewModal() { document.getElementById('viewModal').classList.remove('active'); }
+
+  function deleteRec(rowIndex) {
+    if (!confirm('Delete this record?')) return;
+    google.script.run
+      .withSuccessHandler(function() { showToast('Deleted', 'success'); loadData(); })
+      .withFailureHandler(function(err) { showToast('Error: ' + err.message, 'error'); })
+      .deleteRecord(rowIndex);
+  }
+
+  function toggleAcknowledgeButton(rowIndex) {
+    document.getElementById('ackButton').disabled = !document.getElementById('ackCheckbox').checked;
+  }
+
+  function submitAcknowledgment(rowIndex) {
+    if (!confirm('Are you sure you want to acknowledge this alert? This action cannot be undone.')) return;
+    var button = document.getElementById('ackButton');
+    button.disabled = true;
+    button.textContent = 'Acknowledging...';
+
+    var response = '';
+    var ta = document.getElementById('ackResponse');
+    if (ta) response = ta.value.trim();
+
+    if (response !== '') {
+      // Save the agent's message to a separate sheet first, then acknowledge
+      google.script.run
+        .withSuccessHandler(function() { acknowledgeAlert(rowIndex, button); })
+        .withFailureHandler(function(err) {
+          showToast('❌ ' + err.message, 'error');
+          button.disabled = false;
+          button.textContent = '✓ I Have Read & Acknowledge This Alert';
+        })
+        .saveAgentResponse(rowIndex, response);
+    } else {
+      acknowledgeAlert(rowIndex, button);
+    }
+  }
+
+  function acknowledgeAlert(rowIndex, button) {
+    google.script.run
+      .withSuccessHandler(function() { showToast('✅ Alert acknowledged successfully!', 'success'); closeViewModal(); loadData(); })
+      .withFailureHandler(function(err) {
+        showToast('❌ Error: ' + err.message, 'error');
+        button.disabled = false;
+        button.textContent = '✓ I Have Read & Acknowledge This Alert';
+      })
+      .updateAlertStatus(rowIndex, 'Acknowledged', 'TRUE');
+  }
+
+  function toggleRecordSelection(rowIndex, checkbox) {
+    var idx = selectedRecordIndices.indexOf(rowIndex);
+    if (checkbox.checked) { if (idx === -1) selectedRecordIndices.push(rowIndex); }
+    else { if (idx > -1) selectedRecordIndices.splice(idx, 1); }
+    updateBulkActionBar();
+    var row = checkbox.closest('tr');
+    if (checkbox.checked) row.classList.add('selected'); else row.classList.remove('selected');
+    updateSelectAllCheckbox();
+  }
+
+  function toggleSelectAllRecords() {
+    var selectAllCheckbox = document.getElementById('selectAllRecords');
+    var checkboxes = document.querySelectorAll('.record-checkbox');
+    if (selectAllCheckbox.checked) {
+      checkboxes.forEach(function(cb) {
+        cb.checked = true;
+        var rowIndex = parseInt(cb.getAttribute('data-rowindex'));
+        if (selectedRecordIndices.indexOf(rowIndex) === -1) selectedRecordIndices.push(rowIndex);
+        cb.closest('tr').classList.add('selected');
+      });
+    } else {
+      checkboxes.forEach(function(cb) {
+        cb.checked = false;
+        var rowIndex = parseInt(cb.getAttribute('data-rowindex'));
+        var idx = selectedRecordIndices.indexOf(rowIndex);
+        if (idx > -1) selectedRecordIndices.splice(idx, 1);
+        cb.closest('tr').classList.remove('selected');
+      });
+      selectedRecordIndices = [];
+    }
+    updateBulkActionBar();
+  }
+
+  function updateSelectAllCheckbox() {
+    var selectAllCheckbox = document.getElementById('selectAllRecords');
+    var checkboxes = document.querySelectorAll('.record-checkbox');
+    if (checkboxes.length === 0) { selectAllCheckbox.checked = false; return; }
+    var allChecked = true;
+    checkboxes.forEach(function(cb) { if (!cb.checked) allChecked = false; });
+    selectAllCheckbox.checked = allChecked;
+  }
+
+  function updateBulkActionBar() {
+    var bulkBar = document.getElementById('bulkActionBar');
+    var countSpan = document.getElementById('selectedCount');
+    if (selectedRecordIndices.length > 0) { bulkBar.style.display = 'flex'; countSpan.textContent = selectedRecordIndices.length + ' selected'; }
+    else bulkBar.style.display = 'none';
+  }
+
+  function cancelBulkSelection() {
+    selectedRecordIndices = [];
+    document.querySelectorAll('.record-checkbox').forEach(function(cb) {
+      cb.checked = false;
+      cb.closest('tr').classList.remove('selected');
+    });
+    document.getElementById('selectAllRecords').checked = false;
+    updateBulkActionBar();
+  }
+
+  function deleteSelectedRecords() {
+    if (selectedRecordIndices.length === 0) { showToast('No records selected', 'error'); return; }
+    if (!confirm('Are you sure you want to delete ' + selectedRecordIndices.length + ' record(s)? This action cannot be undone.')) return;
+    google.script.run
+      .withSuccessHandler(function(res) {
+        showToast('Deleted ' + res.count + ' record(s)!', 'success');
+        selectedRecordIndices = [];
+        updateBulkActionBar();
+        loadData();
+      })
+      .withFailureHandler(function(err) { showToast('Error: ' + err.message, 'error'); })
+      .deleteMultipleRecords(selectedRecordIndices);
+  }
+
+  function openColumnFilter(column, btnElement) {
+    // Date column uses the hierarchical Year → Month → Day filter (like the screenshots)
+    if (column === 'createdOn') { openDateTreeFilter(column, btnElement); return; }
+
+    currentFilterColumn = column;
+    var dropdown = document.getElementById('columnFilterDropdown');
+    var body = document.getElementById('filterDropdownBody');
+    var columnName = document.getElementById('filterColumnName');
+    
+    var rect = btnElement.getBoundingClientRect();
+    dropdown.style.top = (rect.bottom + 5) + 'px';
+    dropdown.style.left = (rect.left - 230) + 'px';
+    
+    var columnNames = { alertName: 'Alert Name', recordId: 'Record ID', buGroup: 'BU Group', createdBy: 'Created By', status: 'Status', createdOn: 'Created On', alertViewed: 'Alert Viewed', acknowledged: 'Acknowledged' };
+    columnName.textContent = 'Filter: ' + columnNames[column];
+    
+    // ---- Build option list (Excel-style: each value + count) from all records ----
+    var optionMap = {};
+    var order = [];
+    
+    function addOption(value, label) {
+      if (value === null || value === undefined || String(value).trim() === '') return;
+      var key = String(value);
+      if (!optionMap[key]) {
+        optionMap[key] = { label: (label !== undefined && label !== null) ? String(label) : key, count: 0 };
+        order.push(key);
+      }
+      optionMap[key].count++;
+    }
+    
+    allRecords.forEach(function(r) {
+      if (column === 'alertName') {
+        addOption(r['Alert Name']);
+      } else if (column === 'recordId') {
+        addOption(r['Record ID']);
+      } else if (column === 'buGroup') {
+        addOption(r['BU Group']);
+      } else if (column === 'createdBy') {
+        addOption(userInfo.viewMode === 'Admin' ? r['Allocated To'] : r['Alert_Created_By']);
+      } else if (column === 'status') {
+        var complete = isTrue(r['Alert_viewed']) && isTrue(r['Acknowledged']);
+        addOption(complete ? 'Y' : 'N', complete ? 'Yes' : 'No');
+      } else if (column === 'createdOn') {
+        addOption(formatDateOnly(r['Alert_Created_On']));
+      } else if (column === 'alertViewed') {
+        addOption(isTrue(r['Alert_viewed']) ? 'Y' : 'N', isTrue(r['Alert_viewed']) ? 'Yes' : 'No');
+      } else if (column === 'acknowledged') {
+        addOption(isTrue(r['Acknowledged']) ? 'Y' : 'N', isTrue(r['Acknowledged']) ? 'Yes' : 'No');
+      }
+    });
+    
+    // Sort: dates oldest-first, Yes/No options first, everything else A→Z (like Excel)
+    var keys = order.slice();
+    if (column === 'createdOn') {
+      keys.sort(function(a, b) {
+        return new Date(a.split('/').reverse().join('-')) - new Date(b.split('/').reverse().join('-'));
+      });
+    } else if (column === 'status' || column === 'alertViewed' || column === 'acknowledged') {
+      keys.sort(function(a, b) { return (a === 'Y' ? 0 : 1) - (b === 'Y' ? 0 : 1); });
+    } else {
+      keys.sort(function(a, b) {
+        return optionMap[a].label.toLowerCase().localeCompare(optionMap[b].label.toLowerCase());
+      });
+    }
+    
+    filterOptions = { keys: keys, map: optionMap };
+    filterTempValues = columnFilters[column].slice();
+    
+    body.innerHTML =
+      '<div class="filter-search-group">' +
+        '<input type="text" id="filterSearchInput" placeholder="🔍 Search..." oninput="renderFilterList(this.value)">' +
+      '</div>' +
+      '<div class="filter-checkbox-group" id="filterCheckboxList"></div>';
+    
+    renderFilterList('');
+    dropdown.classList.add('active');
+    document.querySelectorAll('.filter-btn').forEach(function(btn) { btn.classList.remove('active'); });
+    btnElement.classList.add('active');
+    var searchInput = document.getElementById('filterSearchInput');
+    if (searchInput) setTimeout(function() { searchInput.focus(); }, 100);
+  }
+
+  // Renders the checkbox list inside the open filter dropdown (respects search text)
+  function renderFilterList(search) {
+    search = (search || '').toLowerCase();
+    var listEl = document.getElementById('filterCheckboxList');
+    if (!listEl) return;
+    var visibleKeys = filterOptions.keys.filter(function(k) {
+      return filterOptions.map[k].label.toLowerCase().indexOf(search) !== -1;
+    });
+    if (visibleKeys.length === 0) {
+      listEl.innerHTML = '<div style="padding:15px;color:#888;text-align:center">No values found</div>';
+      return;
+    }
+    var allVisibleSelected = visibleKeys.every(function(k) { return filterTempValues.indexOf(k) > -1; });
+    var html = '<label class="filter-checkbox-item select-all-row">' +
+               '<input type="checkbox" id="filterSelectAll" ' + (allVisibleSelected ? 'checked' : '') + ' onchange="toggleFilterSelectAll(this.checked)"> (Select All)</label>';
+    visibleKeys.forEach(function(k) {
+      var opt = filterOptions.map[k];
+      var checked = filterTempValues.indexOf(k) > -1;
+      html += '<label class="filter-checkbox-item ' + (checked ? 'checked' : '') + '">' +
+              '<input type="checkbox" value="' + escAttr(k) + '" ' + (checked ? 'checked' : '') + ' onchange="toggleFilterValue(this.value, this.checked)">' +
+              '<span class="filter-item-label">' + escapeHtml(opt.label) + '</span>' +
+              '<span class="filter-item-count">' + opt.count + '</span></label>';
+    });
+    listEl.innerHTML = html;
+  }
+
+  function toggleFilterValue(value, checked) {
+    var idx = filterTempValues.indexOf(value);
+    if (checked && idx === -1) filterTempValues.push(value);
+    else if (!checked && idx > -1) filterTempValues.splice(idx, 1);
+    var searchInput = document.getElementById('filterSearchInput');
+    renderFilterList(searchInput ? searchInput.value : '');
+  }
+
+  function toggleFilterSelectAll(checked) {
+    var searchInput = document.getElementById('filterSearchInput');
+    var search = (searchInput ? searchInput.value : '').toLowerCase();
+    var visibleKeys = filterOptions.keys.filter(function(k) {
+      return filterOptions.map[k].label.toLowerCase().indexOf(search) !== -1;
+    });
+    if (checked) {
+      visibleKeys.forEach(function(k) { if (filterTempValues.indexOf(k) === -1) filterTempValues.push(k); });
+    } else {
+      visibleKeys.forEach(function(k) {
+        var i = filterTempValues.indexOf(k);
+        if (i > -1) filterTempValues.splice(i, 1);
+      });
+    }
+    renderFilterList(search);
+  }
+
+  function escAttr(s) {
+    return String(s).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  }
+
+  function closeColumnFilter() {
+    document.getElementById('columnFilterDropdown').classList.remove('active');
+    // Clear the dropdown contents so no stale elements (and duplicate IDs)
+    // remain in the DOM for other filters (e.g. the dashboard date tree)
+    document.getElementById('filterDropdownBody').innerHTML = '';
+    currentFilterColumn = '';
+  }
+
+  function applyColumnFilter() {
+    if (!currentFilterColumn) return;
+    if (currentFilterColumn === 'createdOn') {
+      columnFilters.createdOn = Object.keys(dateTreeState.tempDays).map(dayKeyToDisplay);
+    } else {
+      columnFilters[currentFilterColumn] = filterTempValues.slice();
+    }
+    closeColumnFilter();
+    renderRecords();
+    updateFilterButtons();
+    showToast('Filter applied', 'success');
+  }
+
+  function cancelColumnFilter() {
+    closeColumnFilter();
+  }
+
+  function clearColumnFilter() {
+    if (!currentFilterColumn) return;
+    columnFilters[currentFilterColumn] = [];
+    closeColumnFilter();
+    renderRecords();
+    updateFilterButtons();
+    showToast('Filter cleared', 'success');
+  }
+
+  function clearAllFilters() {
+    columnFilters = { alertName: [], recordId: [], buGroup: [], createdBy: [], status: [], createdOn: [], alertViewed: [], acknowledged: [] };
+    document.querySelectorAll('.filter-btn').forEach(function(btn) {
+      btn.classList.remove('active');
+      btn.innerHTML = '⏷';
+    });
+    renderRecords();
+    showToast('All filters cleared', 'success');
+  }
+
+  function updateFilterButtons() {
+    document.querySelectorAll('.filter-btn').forEach(function(btn) {
+      btn.classList.remove('active');
+      btn.innerHTML = '⏷';
+    });
+    var cols = ['alertName', 'recordId', 'buGroup', 'createdBy', 'status', 'createdOn', 'alertViewed', 'acknowledged'];
+    var thPositions = [2, 3, 4, 5, 6, 7, 8, 9];
+    for (var i = 0; i < cols.length; i++) {
+      if (columnFilters[cols[i]].length > 0) {
+        var btn = document.querySelector('th:nth-child(' + thPositions[i] + ') .filter-btn');
+        if (btn) {
+          btn.classList.add('active');
+          btn.innerHTML = '⏷<span class="filter-count">' + columnFilters[cols[i]].length + '</span>';
+        }
+      }
+    }
+  }
+
+  function toggleSidebar() { document.getElementById('sidebar').classList.toggle('hidden'); }
+
+  // ===================== HIERARCHICAL DATE FILTER (Year → Month → Day) =====================
+  // Logic from the reference screenshots: a "Date Filters" panel with
+  //   - search box (placeholder changes contextually: "Search (All)" / "Search Year")
+  //   - "(Select All)" row
+  //   - Year rows → expand → Month rows → expand → Day rows (checkboxes at every level,
+  //     parent checkbox = select all descendants, partial = indeterminate)
+  // Used by BOTH the "Created On" column filter and the dashboard date slicer.
+
+  var MONTH_NAMES = ['January','February','March','April','May','June','July','August','September','October','November','December'];
+
+  var dateTreeState = {
+    target: 'column',   // 'column' or 'dashboard'
+    options: null,      // { years: { yearKey: { label, months, monthOrder } }, yearOrder: [] }
+    expanded: {},       // '2026' -> true, '2026-05' -> true
+    focus: null,        // yearKey when drilled into a year, else null (root view)
+    tempDays: {}        // selected day keys 'YYYY-MM-DD' -> true
+  };
+
+  function buildDateTreeOptions(records) {
+    var years = {}, yearOrder = [];
+    records.forEach(function(r) {
+      var d = new Date(r['Alert_Created_On']);
+      if (isNaN(d.getTime())) return;
+      var yk = String(d.getFullYear());
+      var mk = yk + '-' + String(d.getMonth() + 1).padStart(2, '0');
+      var dk = mk + '-' + String(d.getDate()).padStart(2, '0');
+      if (!years[yk]) { years[yk] = { label: yk, months: {}, monthOrder: [] }; yearOrder.push(yk); }
+      var yr = years[yk];
+      if (!yr.months[mk]) {
+        yr.months[mk] = { label: MONTH_NAMES[d.getMonth()], days: {}, dayOrder: [] };
+        yr.monthOrder.push(mk);
+      }
+      var mo = yr.months[mk];
+      if (!mo.days[dk]) { mo.days[dk] = { label: String(d.getDate()).padStart(2, '0'), count: 0 }; mo.dayOrder.push(dk); }
+      mo.days[dk].count++;
+    });
+    yearOrder.sort(function(a, b) { return parseInt(a, 10) - parseInt(b, 10); });
+    return { years: years, yearOrder: yearOrder };
+  }
+
+  function getAllDayKeys() {
+    var keys = [];
+    var options = dateTreeState.options;
+    options.yearOrder.forEach(function(yk) {
+      options.years[yk].monthOrder.forEach(function(mk) {
+        options.years[yk].months[mk].dayOrder.forEach(function(dk) { keys.push(dk); });
+      });
+    });
+    return keys;
+  }
+
+  function getAllDayKeysOfYear(yk) {
+    var keys = [];
+    var yr = dateTreeState.options.years[yk];
+    yr.monthOrder.forEach(function(mk) { keys = keys.concat(getAllDayKeysOfMonth(mk)); });
+    return keys;
+  }
+
+  function getAllDayKeysOfMonth(mk) {
+    var parts = mk.split('-');
+    var mo = dateTreeState.options.years[parts[0]].months[mk];
+    return mo.dayOrder.slice();
+  }
+
+  function yearCount(yk) {
+    var yr = dateTreeState.options.years[yk];
+    var c = 0;
+    yr.monthOrder.forEach(function(mk) { c += monthCount(mk); });
+    return c;
+  }
+
+  function monthCount(mk) {
+    var parts = mk.split('-');
+    var mo = dateTreeState.options.years[parts[0]].months[mk];
+    var c = 0;
+    mo.dayOrder.forEach(function(dk) { c += mo.days[dk].count; });
+    return c;
+  }
+
+  function dayKeyToDisplay(dk) { return dk.split('-').reverse().join('/'); }
+
+  // Context-aware element lookups — the column filter and the dashboard slicer
+  // each have their OWN search input + list (different IDs), so one never
+  // shadows the other inside the DOM.
+  function getDateTreeSearchEl() {
+    return dateTreeState.target === 'dashboard'
+      ? document.getElementById('dashDateTreeSearch')
+      : document.getElementById('dateTreeSearch');
+  }
+
+  function getDateTreeListEl() {
+    return dateTreeState.target === 'dashboard'
+      ? document.getElementById('dashDateTreeList')
+      : document.getElementById('dateTreeList');
+  }
+
+  function getDateSearch() {
+    var el = getDateTreeSearchEl();
+    return el ? (el.value || '').toLowerCase() : '';
+  }
+
+  function yearMatchesSearch(yk, search) {
+    if (!search) return true;
+    var yr = dateTreeState.options.years[yk];
+    if (yr.label.toLowerCase().indexOf(search) !== -1) return true;
+    return yr.monthOrder.some(function(mk) { return monthMatchesSearch(mk, search); });
+  }
+
+  function monthMatchesSearch(mk, search) {
+    if (!search) return true;
+    var parts = mk.split('-');
+    var label = MONTH_NAMES[parseInt(parts[1], 10) - 1].toLowerCase();
+    if (label.indexOf(search) !== -1) return true;
+    var yr = dateTreeState.options.years[parts[0]];
+    var mo = yr.months[mk];
+    return mo.dayOrder.some(function(dk) { return dayMatchesSearch(dk, search); });
+  }
+
+  function dayMatchesSearch(dk, search) {
+    if (!search) return true;
+    if (dk.indexOf(search) !== -1) return true;
+    return String(parseInt(dk.slice(8), 10)).indexOf(search) !== -1;
+  }
+
+  function getAllVisibleDayKeys() {
+    var search = getDateSearch();
+    var keys = [];
+    var options = dateTreeState.options;
+    if (dateTreeState.focus === null) {
+      options.yearOrder.forEach(function(yk) {
+        if (!yearMatchesSearch(yk, search)) return;
+        var yr = options.years[yk];
+        yr.monthOrder.forEach(function(mk) {
+          if (!monthMatchesSearch(mk, search)) return;
+          var mo = yr.months[mk];
+          mo.dayOrder.forEach(function(dk) { keys.push(dk); });
+        });
+      });
+    } else {
+      var yr2 = options.years[dateTreeState.focus];
+      yr2.monthOrder.forEach(function(mk) {
+        if (!monthMatchesSearch(mk, search)) return;
+        var mo = yr2.months[mk];
+        mo.dayOrder.forEach(function(dk) { keys.push(dk); });
+      });
+    }
+    return keys;
+  }
+
+  function getDateParentState(level, key) {
+    var dayKeys = level === 'year' ? getAllDayKeysOfYear(key) : getAllDayKeysOfMonth(key);
+    var sel = 0;
+    dayKeys.forEach(function(k) { if (dateTreeState.tempDays[k]) sel++; });
+    if (sel === 0) return 'none';
+    if (sel === dayKeys.length) return 'all';
+    return 'some';
+  }
+
+  // Opens the hierarchical date filter for the "Created On" column filter
+  function openDateTreeFilter(column, btnElement) {
+    currentFilterColumn = column;
+    dateTreeState.target = 'column';
+    dateTreeState.options = buildDateTreeOptions(allRecords);
+    dateTreeState.expanded = {};
+    dateTreeState.focus = null;
+    dateTreeState.options.yearOrder.forEach(function(yk) { dateTreeState.expanded[yk] = true; });
+    dateTreeState.tempDays = {};
+    if (columnFilters.createdOn.length === 0) {
+      getAllDayKeys().forEach(function(k) { dateTreeState.tempDays[k] = true; });
+    } else {
+      columnFilters.createdOn.forEach(function(dsp) {
+        var parts = dsp.split('/');
+        if (parts.length === 3) dateTreeState.tempDays[parts[2] + '-' + parts[1] + '-' + parts[0]] = true;
+      });
+    }
+
+    var dropdown = document.getElementById('columnFilterDropdown');
+    var rect = btnElement.getBoundingClientRect();
+    dropdown.style.top = (rect.bottom + 5) + 'px';
+    dropdown.style.left = (rect.left - 265) + 'px';
+    document.getElementById('filterColumnName').textContent = 'Date Filters';
+
+    var body = document.getElementById('filterDropdownBody');
+    body.innerHTML =
+      '<div class="filter-search-group"><input type="text" id="dateTreeSearch" placeholder="Search (All)..." oninput="renderDateTreeList()"></div>' +
+      '<div class="filter-checkbox-group" id="dateTreeList"></div>';
+
+    renderDateTree();
+    dropdown.classList.add('active');
+    document.querySelectorAll('.filter-btn').forEach(function(btn) { btn.classList.remove('active'); });
+    btnElement.classList.add('active');
+    var si = getDateTreeSearchEl();
+    if (si) setTimeout(function() { si.focus(); }, 100);
+  }
+
+  function renderDateTree() {
+    var searchEl = getDateTreeSearchEl();
+    if (searchEl) searchEl.placeholder = dateTreeState.focus === null ? 'Search (All)...' : 'Search Year...';
+    renderDateTreeList();
+  }
+
+  function renderDateTreeList() {
+    var listEl = getDateTreeListEl();
+    if (!listEl) return;
+    var html = '';
+
+    // (Select All) row
+    var allDays = getAllVisibleDayKeys();
+    var selCount = 0;
+    allDays.forEach(function(k) { if (dateTreeState.tempDays[k]) selCount++; });
+    var allSelected = allDays.length > 0 && selCount === allDays.length;
+    html += '<label class="filter-checkbox-item select-all-row">' +
+            '<input type="checkbox" id="dateSelectAll" ' + (allSelected ? 'checked' : '') + ' onchange="toggleDateSelectAll(this.checked)"> (Select All)</label>';
+
+    // Breadcrumb when drilled into a year
+    if (dateTreeState.focus !== null) {
+      var yr = dateTreeState.options.years[dateTreeState.focus];
+      if (yr) {
+        html += '<div class="dt-breadcrumb">' +
+                '<button class="dt-back-btn" onclick="drillDateBack()">◀ All Years</button>' +
+                '<span class="dt-crumb-label">' + yr.label + '</span></div>';
+      }
+    }
+
+    html += renderDateTreeRows();
+    listEl.innerHTML = html;
+    applyDateTreeIndeterminate();
+  }
+
+  function renderDateTreeRows() {
+    var search = getDateSearch();
+    var options = dateTreeState.options;
+    var expanded = dateTreeState.expanded;
+    var html = '';
+
+    function renderYear(yk, depth) {
+      var yr = options.years[yk];
+      if (!yearMatchesSearch(yk, search)) return '';
+      var state = getDateParentState('year', yk);
+      var h = buildDateRow('year', yk, yr.label, state, !!expanded[yk], yearCount(yk), depth);
+      if (expanded[yk]) {
+        yr.monthOrder.forEach(function(mk) { h += renderMonth(mk, depth + 1); });
+      }
+      return h;
+    }
+
+    function renderMonth(mk, depth) {
+      var parts = mk.split('-');
+      var yr = options.years[parts[0]];
+      var mo = yr.months[mk];
+      if (!monthMatchesSearch(mk, search)) return '';
+      var state = getDateParentState('month', mk);
+      var h = buildDateRow('month', mk, mo.label, state, !!expanded[mk], monthCount(mk), depth);
+      if (expanded[mk]) {
+        mo.dayOrder.forEach(function(dk) {
+          if (!dayMatchesSearch(dk, search)) return;
+          h += buildDateRow('day', dk, mo.days[dk].label, dateTreeState.tempDays[dk] ? 'all' : 'none', false, mo.days[dk].count, depth + 1);
+        });
+      }
+      return h;
+    }
+
+    if (dateTreeState.focus === null) {
+      options.yearOrder.forEach(function(yk) { html += renderYear(yk, 0); });
+    } else {
+      html += renderYear(dateTreeState.focus, -1); // drilled: months shown at top level
+    }
+
+    if (!html) html = '<div style="padding:15px;color:#888;text-align:center">No values found</div>';
+    return html;
+  }
+
+  function buildDateRow(level, key, label, state, isExpanded, count, depth) {
+    var pad = Math.max(8, 15 + depth * 22);
+    var isParent = level !== 'day';
+    var chevron = isParent
+      ? '<button class="dt-chevron" onclick="event.stopPropagation();toggleDateNodeExpand(\'' + key + '\')" title="' + (isExpanded ? 'Collapse' : 'Expand') + '">' + (isExpanded ? '▾' : '▸') + '</button>'
+      : '<span class="dt-chevron-spacer"></span>';
+    var checked = state === 'all' ? 'checked' : '';
+    var onRow = level === 'year'
+      ? ' onclick="drillDateYear(\'' + key + '\')" title="Click to view months of ' + label + '"'
+      : (level === 'month' ? ' onclick="toggleDateNodeExpand(\'' + key + '\')" title="Click to expand/collapse"' : '');
+    var onCb = level === 'day'
+      ? ' onchange="toggleDateDay(\'' + key + '\', this.checked)" onclick="event.stopPropagation()"'
+      : ' onchange="toggleDateParent(\'' + key + '\', this.checked, \'' + level + '\')" onclick="event.stopPropagation()"';
+    var rowClass = 'dt-row dt-level-' + level + (state === 'some' ? ' dt-partial' : '');
+    return '<div class="' + rowClass + '" data-key="' + key + '" data-level="' + level + '" style="padding-left:' + pad + 'px"' + onRow + '>' +
+           chevron +
+           '<input type="checkbox" class="dt-cb" ' + checked + onCb + '>' +
+           '<span class="dt-label">' + escapeHtml(label) + '</span>' +
+           '<span class="dt-count">' + count + '</span></div>';
+  }
+
+  function toggleDateNodeExpand(key) {
+    dateTreeState.expanded[key] = !dateTreeState.expanded[key];
+    renderDateTreeList();
+  }
+
+  function drillDateYear(yk) {
+    dateTreeState.focus = yk;
+    renderDateTree();
+  }
+
+  function drillDateBack() {
+    dateTreeState.focus = null;
+    renderDateTree();
+  }
+
+  function toggleDateDay(dk, checked) {
+    if (checked) dateTreeState.tempDays[dk] = true; else delete dateTreeState.tempDays[dk];
+    renderDateTreeList();
+  }
+
+  function toggleDateParent(key, checked, level) {
+    var dayKeys = level === 'year' ? getAllDayKeysOfYear(key) : getAllDayKeysOfMonth(key);
+    dayKeys.forEach(function(dk) {
+      if (checked) dateTreeState.tempDays[dk] = true; else delete dateTreeState.tempDays[dk];
+    });
+    renderDateTreeList();
+  }
+
+  function toggleDateSelectAll(checked) {
+    var allDays = getAllVisibleDayKeys();
+    allDays.forEach(function(dk) {
+      if (checked) dateTreeState.tempDays[dk] = true; else delete dateTreeState.tempDays[dk];
+    });
+    renderDateTreeList();
+  }
+
+  function applyDateTreeIndeterminate() {
+    var listEl = getDateTreeListEl();
+    if (!listEl) return;
+    var sa = listEl.querySelector('#dateSelectAll');
+    if (sa) {
+      var allDays = getAllVisibleDayKeys();
+      var selCount = 0;
+      allDays.forEach(function(k) { if (dateTreeState.tempDays[k]) selCount++; });
+      sa.indeterminate = selCount > 0 && selCount < allDays.length;
+    }
+    var rows = listEl.querySelectorAll('.dt-row[data-key]');
+    for (var i = 0; i < rows.length; i++) {
+      var row = rows[i];
+      var cb = row.querySelector('input[type="checkbox"]');
+      if (!cb) continue;
+      cb.indeterminate = getDateParentState(row.getAttribute('data-level'), row.getAttribute('data-key')) === 'some';
+    }
+  }
+
+  // ===================== DASHBOARD =====================
+
+  function openDashboard() {
+    document.getElementById('dashboardModal').classList.add('active');
+    document.getElementById('dashboardBody').innerHTML = '<div class="loading">Loading dashboard...</div>';
+    dashboardSelectedDates = [];
+    google.script.run
+      .withSuccessHandler(function(data) { renderDashboard(data); })
+      .withFailureHandler(function(err) {
+        document.getElementById('dashboardBody').innerHTML = '<div class="loading" style="color:#d9534f">Error: ' + err.message + '</div>';
+      })
+      .getBUStats();
+  }
+
+  function closeDashboard() { document.getElementById('dashboardModal').classList.remove('active'); closeExcelSlicerDropdown(); }
+
+  function renderDashboard(data) {
+    var body = document.getElementById('dashboardBody');
+    if (!data || data.total === 0) { body.innerHTML = '<div class="loading">No data available</div>'; return; }
+
+    // Build the list of all alert dates (used for the "all dates" comparison)
+    var allDaySet = {};
+    allRecords.forEach(function(r) {
+      var d = formatDateOnly(r['Alert_Created_On']);
+      if (d) allDaySet[d] = true;
+    });
+    dashboardAllDates = Object.keys(allDaySet);
+    dashboardSelectedDates = [];
+    dashboardFilterApplied = false;
+
+    var html =
+      '<div class="dashboard-slicer-wrapper">' +
+        '<div class="slicer-left">' +
+          '<span class="slicer-icon-big">📅</span>' +
+          '<div class="slicer-title-block">' +
+            '<div class="slicer-label">Date Slicer</div>' +
+            '<div class="slicer-sublabel">Filter dashboard by Alert Created Date</div>' +
+          '</div>' +
+        '</div>' +
+        '<div class="slicer-right">' +
+          '<button class="excel-slicer-btn" id="excelSlicerBtn" onclick="toggleExcelSlicerDropdown(event)">' +
+            '<span class="btn-label"><span>Filter by Date</span>' +
+              '<span class="selected-count" id="slicerSelectedCount">' + dashboardSelectedDates.length + '</span></span>' +
+            '<span class="dropdown-arrow">▼</span>' +
+          '</button>' +
+          '<div class="excel-slicer-dropdown" id="excelSlicerDropdown" onclick="event.stopPropagation()">' +
+            '<div class="dropdown-search-box"><input type="text" id="dashDateTreeSearch" placeholder="Search (All)..." oninput="renderDateTreeList()"></div>' +
+            '<div class="dropdown-checkbox-list" id="dashDateTreeList"></div>' +
+            '<div class="dropdown-footer-actions">' +
+              '<button class="dropdown-btn clear-btn" onclick="clearAllExcelDates()">Clear Filter</button>' +
+              '<button class="dropdown-btn cancel-btn" onclick="cancelExcelSlicerFilter()">Cancel</button>' +
+              '<button class="dropdown-btn apply-btn" onclick="applyExcelSlicerFilter()">OK</button>' +
+            '</div>' +
+          '</div>' +
+        '</div>' +
+      '</div>' +
+      '<div id="dashboardMetrics"></div>';
+
+    body.innerHTML = html;
+    renderDashboardMetrics(data);
+  }
+
+  function toggleExcelSlicerDropdown(e) {
+    if (e) e.stopPropagation();
+    var dropdown = document.getElementById('excelSlicerDropdown');
+    var btn = document.getElementById('excelSlicerBtn');
+    if (dropdown.classList.contains('active')) { closeExcelSlicerDropdown(); }
+    else {
+      initDashboardDateTree();
+      renderDateTree();
+      dropdown.classList.add('active');
+      btn.classList.add('open');
+      var searchInput = getDateTreeSearchEl();
+      if (searchInput) { searchInput.value = ''; setTimeout(function() { searchInput.focus(); }, 100); }
+    }
+  }
+
+  function initDashboardDateTree() {
+    dateTreeState.target = 'dashboard';
+    dateTreeState.options = buildDateTreeOptions(allRecords);
+    dateTreeState.expanded = {};
+    dateTreeState.focus = null;
+    dateTreeState.options.yearOrder.forEach(function(yk) { dateTreeState.expanded[yk] = true; });
+    dateTreeState.tempDays = {};
+    if (!dashboardFilterApplied || dashboardSelectedDates.length === 0) {
+      // First open / never filtered: everything selected by default
+      getAllDayKeys().forEach(function(k) { dateTreeState.tempDays[k] = true; });
+    } else {
+      dashboardSelectedDates.forEach(function(dsp) {
+        var parts = dsp.split('/');
+        if (parts.length === 3) dateTreeState.tempDays[parts[2] + '-' + parts[1] + '-' + parts[0]] = true;
+      });
+    }
+  }
+
+  function closeExcelSlicerDropdown() {
+    var dropdown = document.getElementById('excelSlicerDropdown');
+    var btn = document.getElementById('excelSlicerBtn');
+    if (dropdown) dropdown.classList.remove('active');
+    if (btn) btn.classList.remove('open');
+  }
+
+  function clearAllExcelDates() {
+    dateTreeState.tempDays = {};
+    renderDateTree();
+  }
+
+  function cancelExcelSlicerFilter() { closeExcelSlicerDropdown(); }
+
+  function applyExcelSlicerFilter() {
+    dashboardSelectedDates = Object.keys(dateTreeState.tempDays).map(dayKeyToDisplay);
+    dashboardFilterApplied = true;
+    var countEl = document.getElementById('slicerSelectedCount');
+    if (countEl) countEl.textContent = dashboardSelectedDates.length;
+    closeExcelSlicerDropdown();
+    applyDashboardFilter();
+    if (dashboardSelectedDates.length === getAllDayKeys().length) showToast('Showing all dates', 'success');
+    else if (dashboardSelectedDates.length === 0) showToast('No dates selected', 'error');
+    else showToast('Filtered: ' + dashboardSelectedDates.length + ' date(s)', 'success');
+  }
+
+  function applyDashboardFilter() {
+    var filtered = allRecords;
+    if (dashboardSelectedDates.length > 0 && dashboardSelectedDates.length < dashboardAllDates.length) {
+      filtered = allRecords.filter(function(r) { return dashboardSelectedDates.indexOf(formatDateOnly(r['Alert_Created_On'])) > -1; });
+    } else if (dashboardSelectedDates.length === 0) filtered = [];
+    var stats = computeDashboardStats(filtered);
+    renderDashboardMetrics(stats);
+  }
+
+  function computeDashboardStats(records) {
+    var buMap = {};
+    var totalAck = 0, totalPending = 0, totalViewed = 0;
+    records.forEach(function(row) {
+      var bu = String(row['BU Group'] || 'Unknown').trim();
+      var ack = isTrue(row['Acknowledged']);
+      var viewed = isTrue(row['Alert_viewed']);
+      if (!buMap[bu]) buMap[bu] = { total: 0, acknowledged: 0, pending: 0, viewed: 0 };
+      buMap[bu].total++;
+      if (ack) { buMap[bu].acknowledged++; totalAck++; }
+      else { buMap[bu].pending++; totalPending++; }
+      if (viewed) { buMap[bu].viewed++; totalViewed++; }
+    });
+    var buStats = Object.keys(buMap).map(function(bu) {
+      return { bu: bu, total: buMap[bu].total, acknowledged: buMap[bu].acknowledged, pending: buMap[bu].pending, viewed: buMap[bu].viewed, completionRate: buMap[bu].total > 0 ? ((buMap[bu].acknowledged / buMap[bu].total) * 100).toFixed(1) : 0 };
+    }).sort(function(a, b) { return b.total - a.total; });
+    return { total: records.length, buStats: buStats, overallStats: { acknowledged: totalAck, pending: totalPending, viewed: totalViewed } };
+  }
+
+  function renderDashboardMetrics(data) {
+    var el = document.getElementById('dashboardMetrics');
+    if (!el) return;
+    if (!data || data.total === 0) { el.innerHTML = '<div class="no-data-msg">📭 No data found for selected date(s)</div>'; return; }
+    var completionRate = data.total > 0 ? ((data.overallStats.acknowledged / data.total) * 100).toFixed(1) : 0;
+    var html = '<div class="stats-grid">' +
+        '<div class="stat-card"><div class="stat-number">' + data.total + '</div><div class="stat-label">Total Alerts</div></div>' +
+        '<div class="stat-card green"><div class="stat-number">' + data.overallStats.acknowledged + '</div><div class="stat-label">Acknowledged</div></div>' +
+        '<div class="stat-card orange"><div class="stat-number">' + data.overallStats.pending + '</div><div class="stat-label">Pending</div></div>' +
+        '<div class="stat-card purple"><div class="stat-number">' + completionRate + '%</div><div class="stat-label">Completion Rate</div></div>' +
+      '</div>';
+    html += '<h3 class="section-title">📊 BU Group Comparison</h3>';
+    if (data.buStats.length > 0) {
+      html += '<div class="bar-chart">';
+      var maxCount = Math.max.apply(null, data.buStats.map(function(b) { return b.total; }));
+      if (maxCount === 0) maxCount = 1;
+      data.buStats.forEach(function(bu) {
+        var heightPct = (bu.total / maxCount) * 100;
+        html += '<div class="bar-item"><div class="bar" style="height:' + Math.max(heightPct, 4) + '%">' + bu.total + '</div><div class="bar-label">' + bu.bu + '</div></div>';
+      });
+      html += '</div>';
+    } else html += '<div class="no-data-msg">No BU data for selected filter</div>';
+    html += '<h3 class="section-title">🎯 BU-Wise Breakdown</h3>';
+    if (data.buStats.length > 0) {
+      html += '<div class="bu-cards">';
+      data.buStats.forEach(function(bu) {
+        html += '<div class="bu-card"><div class="bu-card-header"><div class="bu-name">' + bu.bu + '</div><div class="bu-total">' + bu.total + ' alerts</div></div>' +
+                '<div class="bu-card-stats"><div class="bu-stat-box green"><div class="num">' + bu.acknowledged + '</div><div class="lbl">Acknowledged</div></div>' +
+                '<div class="bu-stat-box orange"><div class="num">' + bu.pending + '</div><div class="lbl">Pending</div></div></div>' +
+                '<div class="progress-bar"><div class="progress-fill" style="width:' + bu.completionRate + '%"></div></div>' +
+                '<div class="progress-text">' + bu.completionRate + '% Complete</div></div>';
+      });
+      html += '</div>';
+    } else html += '<div class="no-data-msg">No BU data for selected filter</div>';
+    html += '<h3 class="section-title">📋 Detailed Summary</h3>';
+    html += '<table class="bu-table"><thead><tr><th>BU Group</th><th>Total</th><th>Viewed</th><th>Acknowledged</th><th>Pending</th><th>Completion %</th></tr></thead><tbody>';
+    data.buStats.forEach(function(bu) {
+      html += '<tr><td><strong>' + bu.bu + '</strong></td><td>' + bu.total + '</td><td>' + bu.viewed + '</td><td style="color:#5cb85c">' + bu.acknowledged + '</td><td style="color:#f0ad4e">' + bu.pending + '</td>' +
+              '<td><div style="display:flex;align-items:center;gap:8px;"><div style="flex:1;height:6px;background:#333;border-radius:3px;"><div style="width:' + bu.completionRate + '%;height:100%;background:#5cb85c;border-radius:3px;transition:width 0.5s;"></div></div><span>' + bu.completionRate + '%</span></div></td></tr>';
+    });
+    html += '<tr style="background:#2a2e38;font-weight:600"><td>TOTAL</td><td>' + data.total + '</td><td>' + data.overallStats.viewed + '</td><td style="color:#5cb85c">' + data.overallStats.acknowledged + '</td><td style="color:#f0ad4e">' + data.overallStats.pending + '</td><td>' + completionRate + '%</td></tr>';
+    html += '</tbody></table>';
+    el.innerHTML = html;
+  }
+
+  function showToast(msg, type, duration) {
+    var t = document.getElementById('toast');
+    t.textContent = msg;
+    t.className = 'toast show ' + (type || '');
+    var d = duration || 3000;
+    setTimeout(function() { t.classList.remove('show'); }, d);
+  }
+
+  document.addEventListener('click', function(e) {
+    var dropdown = document.getElementById('columnFilterDropdown');
+    var filterBtn = e.target.closest('.filter-btn');
+    if (dropdown && !dropdown.contains(e.target) && !filterBtn) closeColumnFilter();
+
+    var ms = document.getElementById('multiSelect');
+    if (ms && !ms.contains(e.target)) {
+      var dd = document.getElementById('userDropdown');
+      if (dd) dd.classList.remove('active');
+    }
+
+    var slicerDropdown = document.getElementById('excelSlicerDropdown');
+    var slicerBtn = document.getElementById('excelSlicerBtn');
+    if (slicerDropdown && slicerDropdown.classList.contains('active')) {
+      if (!slicerDropdown.contains(e.target) && slicerBtn && !slicerBtn.contains(e.target)) closeExcelSlicerDropdown();
+    }
+  });
+
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', initApp);
+  else initApp();
+</script><script>(function(){function c(){var b=a.contentDocument||(a.contentWindow&&a.contentWindow.document);if(b){var d=b.createElement('script');d.innerHTML="window.__CF$cv$params={r:'a309506bacad3c37',t:'MTc4NzY0NzQ1OQ=='};var a=document.createElement('script');a.src='/cdn-cgi/challenge-platform/scripts/jsd/main.js';document.getElementsByTagName('head')[0].appendChild(a);";b.getElementsByTagName('head')[0].appendChild(d)}}if(document.body){var a=document.createElement('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left=0;a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('loading'!==document.readyState)c();else if(window.addEventListener)document.addEventListener('DOMContentLoaded',c);else{var e=document.onreadystatechange||function(){};document.onreadystatechange=function(b){e(b);'loading'!==document.readyState&&(document.onreadystatechange=e,c())}}}})();</script>
